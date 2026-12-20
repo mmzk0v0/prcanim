@@ -1,0 +1,13 @@
+{
+  "name": "com.mimizuku.prcanim",
+  "version": "0.1.0",
+  "displayName": "PRCAnim",
+  "description": "Timeline-based animation system for Unity.",
+  "dependencies": {
+    "com.unity.ugui": "2.0.0"
+  },
+  "unity": "6000.0",
+  "author": {
+    "name": "mimizuku"
+  }
+}
