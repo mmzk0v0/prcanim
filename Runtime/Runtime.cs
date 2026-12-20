@@ -17,6 +17,10 @@ using ULPLoop = UnityEngine.LowLevel.PlayerLoop;
 //    Do(timeline)      子 Timeline を別トラックで起動 (Wait(timeline) なら完了待ち)
 //    Tag(name)         位置ラベル。Jump の飛び先
 //    Hold()            このトラックをここで止める。Jump されるまで動かない
+//    Watch(cond, tag)  cond が false→true になった瞬間に、このトラックを tag へ Jump する (エッジ駆動)。
+//                      Timeline 全体に効く宣言で、書く位置は関係ない。同時に成立したら先に書いた方が勝ち
+//    Unwatch()         ここから先、このトラックの Watch をやめる (やめると Hold 中は休眠に戻る)
+//    Call(action)      その場で処理を呼んで次へ (シーン遷移など DSL にない処理用)。Call(state, static x => ...) なら GC なし
 //    Break()           囲んでいる Splash ブロックを抜けて親の続きへ (Splash 外なら 1 周の終わりへ)
 //    Splash(timeline)  子の中身(とタグ)を、その場で親に展開する (ビルド時のスナップショット)
 //
@@ -28,6 +32,12 @@ using ULPLoop = UnityEngine.LowLevel.PlayerLoop;
 //    * 1 周で一度も待たない Repeat は、1 フレームに MaxStepsPerTick 回で打ち切って警告する
 //    * 余った時間は次のステップへ持ち越す (Repeat してもズレない)
 //    * 実行中のアロケーションは 0。デリゲートやクロージャ等は Create() (組み立て時) にだけ発生する
+//
+//  性能メモ
+//    * 競合判定は (対象, プロパティ) をキーにした辞書で O(1)。op 開始のたびに全 Track を舐めない
+//    * 完了済みの root / op を持たない Hold 中の Track は『休眠』扱いで、毎フレームの走査から外れる
+//      (Jump されると復帰)。破棄の検出は 120 フレームごとの掃除で行う
+//    * activeInHierarchy (ネイティブ呼び出し) は GameObject ごとに 1 フレーム 1 回まで
 // ============================================================================
 namespace PRCAnim {
 
@@ -58,6 +68,7 @@ namespace PRCAnim {
 
         internal readonly List<Step> steps = new List<Step>();
         internal readonly Dictionary<string, int> tags = new Dictionary<string, int>();
+        internal readonly List<Watcher> watchers = new List<Watcher>();
 
         /// <summary>そのタグを持つ全トラックへ Jump する</summary>
         public static void Jump(string tag) => TimelineRunner.QueueJump(null, tag);
@@ -100,6 +111,39 @@ namespace PRCAnim {
             return this;
         }
 
+        public Timeline Call(Action action) {
+            if (action == null) { Debug.LogError("[PRCAnim] Call: action is null."); return this; }
+            steps.Add(new Step { kind = StepKind.Call, call = new ActionCall(action) });
+            return this;
+        }
+
+        /// <summary>state を引数で渡す版。static ラムダと組み合わせるとクロージャが作られない</summary>
+        public Timeline Call<T>(T state, Action<T> action) {
+            if (action == null) { Debug.LogError("[PRCAnim] Call(state, action): action is null."); return this; }
+            steps.Add(new Step { kind = StepKind.Call, call = new StateCall<T>(state, action) });
+            return this;
+        }
+
+        // ---- 監視 ----------------------------------------------------------
+        public Timeline Watch(Func<bool> cond, string tag) => AddWatcher(cond == null ? null : new FuncCond(cond), tag);
+
+        /// <summary>state を引数で渡す版。static ラムダと組み合わせるとクロージャが作られない</summary>
+        public Timeline Watch<T>(T state, Func<T, bool> cond, string tag) =>
+            AddWatcher(cond == null ? null : new StateCond<T>(state, cond), tag);
+
+        public Timeline Watch(PRCBool flag, string tag) => AddWatcher(flag == null ? null : new FlagCond(flag), tag);
+
+        public Timeline Unwatch() {
+            steps.Add(new Step { kind = StepKind.Unwatch });
+            return this;
+        }
+
+        Timeline AddWatcher(ICond cond, string tag) {
+            if (cond == null || string.IsNullOrEmpty(tag)) { Debug.LogError("[PRCAnim] Watch: cond or tag is empty."); return this; }
+            watchers.Add(new Watcher { cond = cond, tag = tag });
+            return this;
+        }
+
         public Timeline Hold() {
             steps.Add(new Step { kind = StepKind.Hold });
             return this;
@@ -125,6 +169,7 @@ namespace PRCAnim {
             int start = steps.Count;
             int end = start + child.steps.Count;
             foreach (KeyValuePair<string, int> kv in child.tags) AddTag(kv.Key, start + kv.Value);
+            watchers.AddRange(child.watchers);
             for (int i = 0; i < child.steps.Count; i++) {
                 Step s = child.steps[i];
                 if (s.kind == StepKind.Break) s.target = s.target < 0 ? end : s.target + start;
@@ -171,7 +216,7 @@ namespace PRCAnim {
                         op.ease = d.hasEase ? d.easeType : (hasEase ? modEase : Ease.Linear);
                         op.duration = op.Instant ? 0f : (d.hasTime ? d.targetTime : (hasTime ? modTime : 0f));
                     }
-                    if (op != null) ops.Add(op);
+                    if (op != null) { op.key = new OpKey(op.Target, op.Prop); ops.Add(op); }
                 }
             }
             if (ops.Count == 0) Debug.LogWarning("[PRCAnim] " + (blocking ? "Wait" : "Do") + "() has no operation.");
@@ -202,6 +247,7 @@ namespace PRCAnim {
         public Transform tf;
         public Vector3 vFrom, vTo;
         public bool hasFrom;
+        public bool local; // Pos: localPosition で動かす
 
         public Graphic g;
         public Color cFrom, cTo;
@@ -301,6 +347,13 @@ namespace PRCAnim {
         public static InputData Pos(this GameObject go, Vector3 from, Vector3 to) {
             return new InputData(InputKind.Pos) { tf = go.transform, vFrom = from, vTo = to, hasFrom = true };
         }
+        /// <summary>localPosition 版 (UI の「x -1920 → 0」のような親基準の移動はこちら)</summary>
+        public static InputData LocalPos(this GameObject go, Vector3 to) {
+            return new InputData(InputKind.Pos) { tf = go.transform, vTo = to, local = true };
+        }
+        public static InputData LocalPos(this GameObject go, Vector3 from, Vector3 to) {
+            return new InputData(InputKind.Pos) { tf = go.transform, vFrom = from, vTo = to, hasFrom = true, local = true };
+        }
         public static InputData Rot(this GameObject go, Vector3 toEuler) {
             return new InputData(InputKind.Rot) { tf = go.transform, vTo = toEuler };
         }
@@ -317,6 +370,13 @@ namespace PRCAnim {
             d.cFrom = from; d.cTo = to; d.hasFrom = true;
             return d;
         }
+        /// <summary>Graphic (Image など) を直接指定する版。GetComponent の曖昧さがない</summary>
+        public static InputData Col(this Graphic g, Color to) {
+            return new InputData(InputKind.Col) { g = g, cTo = to };
+        }
+        public static InputData Col(this Graphic g, Color from, Color to) {
+            return new InputData(InputKind.Col) { g = g, cFrom = from, cTo = to, hasFrom = true };
+        }
         static InputData ColBase(GameObject go) {
             InputData d = new InputData(InputKind.Col);
             Graphic g = go.GetComponent<Graphic>();
@@ -331,8 +391,20 @@ namespace PRCAnim {
     //  Internal: ops
     // ========================================================================
 
+    /// <summary>競合判定のキー。target は参照同一性で比較する (Unity の == は使わない)</summary>
+    internal readonly struct OpKey : IEquatable<OpKey> {
+        public readonly object target;
+        public readonly int prop;
+        public OpKey(object target, int prop) { this.target = target; this.prop = prop; }
+        public bool Equals(OpKey o) => ReferenceEquals(target, o.target) && prop == o.prop;
+        public override bool Equals(object o) => o is OpKey k && Equals(k);
+        public override int GetHashCode() =>
+            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(target) * 397 ^ prop;
+    }
+
     internal sealed class ActiveOp {
         public Op op;
+        public bool registered; // TimelineRunner の競合辞書に載っている
         public float elapsed;
         public bool blocking;
         public bool cancelled;
@@ -345,6 +417,7 @@ namespace PRCAnim {
     }
 
     internal abstract class Op {
+        public OpKey key; // ビルド時に 1 回だけ計算する (Target / Prop を毎回呼ばない)
         public Ease ease;
         public float duration;
         internal virtual bool Instant => false;
@@ -378,7 +451,7 @@ namespace PRCAnim {
                     return new BoolOp(d.pb, d.b);
                 case InputKind.Pos:
                     if (d.tf == null) break;
-                    return new PosOp(d.tf, d.hasFrom, d.vFrom, d.vTo);
+                    return new PosOp(d.tf, d.local, d.hasFrom, d.vFrom, d.vTo);
                 case InputKind.Rot:
                     if (d.tf == null) break;
                     return new RotOp(d.tf, d.hasFrom, d.vFrom, d.vTo);
@@ -434,14 +507,17 @@ namespace PRCAnim {
     }
 
     internal sealed class PosOp : Op {
-        readonly Transform tf; readonly bool hasFrom; readonly Vector3 from, to;
-        public PosOp(Transform tf, bool hasFrom, Vector3 from, Vector3 to) {
-            this.tf = tf; this.hasFrom = hasFrom; this.from = from; this.to = to;
+        readonly Transform tf; readonly bool local; readonly bool hasFrom; readonly Vector3 from, to;
+        public PosOp(Transform tf, bool local, bool hasFrom, Vector3 from, Vector3 to) {
+            this.tf = tf; this.local = local; this.hasFrom = hasFrom; this.from = from; this.to = to;
         }
         internal override object Target => tf;
         internal override int Prop => OpFactory.PropPos;
-        internal override void Begin(ActiveOp a) => a.v0 = hasFrom ? from : tf.position;
-        internal override void Apply(ActiveOp a, float t) => tf.position = Vector3.LerpUnclamped(a.v0, to, t);
+        internal override void Begin(ActiveOp a) => a.v0 = hasFrom ? from : (local ? tf.localPosition : tf.position);
+        internal override void Apply(ActiveOp a, float t) {
+            Vector3 v = Vector3.LerpUnclamped(a.v0, to, t);
+            if (local) tf.localPosition = v; else tf.position = v;
+        }
     }
 
     internal sealed class RotOp : Op {
@@ -496,7 +572,12 @@ namespace PRCAnim {
     //  Internal: steps / conditions
     // ========================================================================
 
-    internal enum StepKind { Delay, Ops, Cond, Tag, Hold, Break }
+    internal enum StepKind { Delay, Ops, Cond, Tag, Hold, Break, Call, Unwatch }
+
+    internal struct Watcher {
+        public ICond cond;
+        public string tag;
+    }
 
     internal struct Step {
         public StepKind kind;
@@ -504,10 +585,24 @@ namespace PRCAnim {
         public float time;
         public Op[] ops;
         public ICond cond;
+        public ICall call;
         public int target; // Break の飛び先。-1 = 未解決 (Splash の外 → 1 周の終わり)
     }
 
     internal interface ICond { bool Check(); }
+    internal interface ICall { void Invoke(); }
+
+    internal sealed class ActionCall : ICall {
+        readonly Action a;
+        public ActionCall(Action a) { this.a = a; }
+        public void Invoke() => a();
+    }
+
+    internal sealed class StateCall<T> : ICall {
+        readonly T state; readonly Action<T> a;
+        public StateCall(T state, Action<T> a) { this.state = state; this.a = a; }
+        public void Invoke() => a(state);
+    }
 
     internal sealed class FuncCond : ICond {
         readonly Func<bool> f;
@@ -550,13 +645,22 @@ namespace PRCAnim {
         ICond cond;
         int blockingCount;
         bool warnedSpin;
+        bool warnedTag;
+        bool watching;      // Watch が有効
+        bool[] watchPrev;   // 各 Watch の前回の値 (立ち上がり検出用)
 
         public void Init(Timeline d, bool root) {
             def = d; isRoot = root;
             dead = false; finished = false; begun = false;
             state = State.Ready; cursor = 0;
             timer = 0f; waitTarget = 0f; carry = 0f; waitLeftover = float.MaxValue;
-            cond = null; blockingCount = 0; warnedSpin = false;
+            cond = null; blockingCount = 0; warnedSpin = false; warnedTag = false;
+            int n = d.watchers.Count;
+            watching = n > 0;
+            if (watching) {
+                if (watchPrev == null || watchPrev.Length < n) watchPrev = new bool[n];
+                else Array.Clear(watchPrev, 0, n);
+            }
         }
 
         public void Recycle() {
@@ -565,24 +669,16 @@ namespace PRCAnim {
             active.Clear();
         }
 
+        /// <summary>毎フレーム回す必要がない状態。終了済み / op を持たない Hold 中。Jump で復帰する</summary>
+        public bool Dormant => !watching && (finished || (state == State.Holding && active.Count == 0));
+
         public void Kill() {
             if (dead) return;
             dead = true;
+            TimelineRunner.MarkDirty();
             for (int i = 0; i < active.Count; i++) ReleaseActive(active[i]);
             active.Clear();
             blockingCount = 0;
-        }
-
-        public void CancelMatching(Op incoming) {
-            for (int i = 0; i < active.Count; i++) {
-                ActiveOp a = active[i];
-                if (a.cancelled) continue;
-                object target = incoming.Target;
-                if (target == null) continue;
-                if (!ReferenceEquals(a.op.Target, target) || a.op.Prop != incoming.Prop) continue;
-                a.cancelled = true;
-                if (a.child != null && a.child.version == a.childVersion) a.child.Kill();
-            }
         }
 
         public void JumpTo(int index) {
@@ -602,8 +698,10 @@ namespace PRCAnim {
         }
 
         public void Tick(float dt) {
-            if (dead || finished) return;
+            if (dead) return;
             if (!begun) { begun = true; RunSteps(); return; }
+            if (watching) EvaluateWatchers();
+            if (dead || finished) return;
 
             for (int i = 0; i < active.Count;) {
                 ActiveOp a = active[i];
@@ -632,6 +730,23 @@ namespace PRCAnim {
 
         // ---- 内部 ----------------------------------------------------------
 
+        /// <summary>false→true になった Watch のうち、先に書いたものへ Jump する。後ろのものの変化は無視される</summary>
+        void EvaluateWatchers() {
+            List<Watcher> ws = def.watchers;
+            int fire = -1;
+            for (int i = 0; i < ws.Count; i++) {
+                bool now = ws[i].cond.Check();
+                if (now && !watchPrev[i] && fire < 0) fire = i;
+                watchPrev[i] = now;
+            }
+            if (fire < 0) return;
+            if (def.tags.TryGetValue(ws[fire].tag, out int index)) JumpTo(index);
+            else if (!warnedTag) {
+                warnedTag = true;
+                Debug.LogWarning("[PRCAnim] Watch: tag '" + ws[fire].tag + "' not found.");
+            }
+        }
+
         static bool Evaluate(ActiveOp a, out float left) {
             float d = a.op.duration;
             if (d <= 0f) {
@@ -656,7 +771,8 @@ namespace PRCAnim {
         }
 
         void Finish() {
-            if (isRoot) finished = true; else dead = true;
+            if (isRoot) finished = true;
+            else { dead = true; TimelineRunner.MarkDirty(); }
         }
 
         void RunSteps() {
@@ -734,6 +850,16 @@ namespace PRCAnim {
                     cursor = s.target >= 0 ? s.target : def.steps.Count;
                     break;
 
+                case StepKind.Unwatch:
+                    watching = false;
+                    cursor++;
+                    break;
+
+                case StepKind.Call:
+                    cursor++; // 先に進める (Call 内で例外が出ても同じ Call を毎フレーム呼び直さない)
+                    s.call.Invoke();
+                    break;
+
                 case StepKind.Ops:
                     StartOps(s);
                     break;
@@ -766,6 +892,7 @@ namespace PRCAnim {
                     TimelineRunner.ReleaseOp(a);
                 } else {
                     active.Add(a);
+                    TimelineRunner.Register(a);
                     if (s.blocking) blockingCount++;
                 }
             }
@@ -794,14 +921,26 @@ namespace PRCAnim {
         static readonly List<JumpRequest> jumps = new List<JumpRequest>();
         static readonly Stack<Track> trackPool = new Stack<Track>();
         static readonly Stack<ActiveOp> opPool = new Stack<ActiveOp>();
+        // 実行中の op を (対象, プロパティ) で引く。新しい op が来たら古い方をキャンセルするための索引
+        static readonly Dictionary<OpKey, ActiveOp> activeByKey = new Dictionary<OpKey, ActiveOp>();
+
+        const int SweepIntervalFrames = 120;
+        static int sweepCounter;
+        static bool dirty;
 
         public static int TrackCount => tracks.Count;
+        internal static int ActiveKeyCount => activeByKey.Count;
 
         public static void Reset() {
             tracks.Clear();
             owners.Clear();
             jumps.Clear();
+            activeByKey.Clear();
+            dirty = false;
+            sweepCounter = 0;
         }
+
+        internal static void MarkDirty() { dirty = true; }
 
         public static void QueueJump(IPRCAnim owner, string tag) {
             if (string.IsNullOrEmpty(tag)) return;
@@ -813,16 +952,29 @@ namespace PRCAnim {
             ProcessJumps();
             float dt = UnityEngine.Time.deltaTime;
             int n = tracks.Count; // このフレームで増える子 Track は次フレームから
+            // activeInHierarchy はネイティブ呼び出し。同じ GameObject が続く間 (root と子) は結果を使い回す
+            GameObject lastGo = null;
+            bool lastActive = false;
             // 後ろから回す: 子 (後から作られる) が先に更新され、親が同フレームで完了を拾える
             for (int i = n - 1; i >= 0; i--) {
                 Track t = tracks[i];
-                if (t.dead) continue;
+                if (t.dead || t.Dormant) continue;
                 GameObject go = t.def.objInstance;
                 if (go == null) { t.Kill(); continue; } // Unity の == 。'is null' は使わない
-                if (!go.activeInHierarchy) continue;
+                if (!ReferenceEquals(go, lastGo)) { lastGo = go; lastActive = go.activeInHierarchy; }
+                if (!lastActive) continue;
                 t.Tick(dt);
             }
-            Compact();
+            if (++sweepCounter >= SweepIntervalFrames) { sweepCounter = 0; SweepDestroyed(); }
+            if (dirty) Compact();
+        }
+
+        /// <summary>休眠中の Track は Updater で見ないので、破棄された GameObject の分をここで回収する</summary>
+        static void SweepDestroyed() {
+            for (int i = 0; i < tracks.Count; i++) {
+                Track t = tracks[i];
+                if (!t.dead && t.def.objInstance == null) t.Kill();
+            }
         }
 
         public static void DisposeExpiredTimeline() {
@@ -871,11 +1023,20 @@ namespace PRCAnim {
             jumps.Clear();
         }
 
+        /// <summary>同じ (対象, プロパティ) で実行中の op があればキャンセルする。O(1)</summary>
         internal static void CancelConflicts(Op incoming) {
-            for (int i = 0; i < tracks.Count; i++) {
-                Track t = tracks[i];
-                if (!t.dead) t.CancelMatching(incoming);
-            }
+            if (incoming.key.target == null) return;
+            if (!activeByKey.TryGetValue(incoming.key, out ActiveOp old)) return;
+            activeByKey.Remove(incoming.key);
+            old.registered = false;
+            old.cancelled = true;
+            if (old.child != null && old.child.version == old.childVersion) old.child.Kill();
+        }
+
+        internal static void Register(ActiveOp a) {
+            if (a.op.key.target == null) return;
+            activeByKey[a.op.key] = a;
+            a.registered = true;
         }
 
         internal static Track StartChild(Timeline def) {
@@ -887,6 +1048,7 @@ namespace PRCAnim {
         }
 
         static void Compact() {
+            dirty = false;
             int w = 0;
             for (int r = 0; r < tracks.Count; r++) {
                 Track t = tracks[r];
@@ -906,6 +1068,12 @@ namespace PRCAnim {
         internal static ActiveOp RentOp() => opPool.Count > 0 ? opPool.Pop() : new ActiveOp();
 
         internal static void ReleaseOp(ActiveOp a) {
+            // 自分が辞書に載っている場合だけ外す (後から来た op に置き換わっていたら触らない)
+            if (a.registered) {
+                if (activeByKey.TryGetValue(a.op.key, out ActiveOp cur) && ReferenceEquals(cur, a))
+                    activeByKey.Remove(a.op.key);
+                a.registered = false;
+            }
             a.op = null; a.child = null;
             opPool.Push(a);
         }

@@ -1,2 +1,6 @@
 /_dev/
 /_dev.meta
+!Tests~/
+!Tests~/**
+Tests~/bin/
+Tests~/obj/
