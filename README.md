@@ -1,7 +1,5 @@
 # PRCAnim
 
-# PRCAnim
-
 A timeline-based animation system for Unity. Made by mimizuku.
 
 Tested with Unity 6 or later.
@@ -10,7 +8,7 @@ Tested with Unity 6 or later.
 
 Add this URL in Unity Package Manager:
 
-`https://github.com/mmzk0v0/prcanim.git#0.1.0`
+`https://github.com/mmzk0v0/prcanim.git#0.1.1`
 
 ## Features
 
@@ -21,6 +19,10 @@ Add this URL in Unity Package Manager:
 See `Usage/Sample.cs` for examples.
 
 ## Changelog
+
+### 0.1.1
+
+- Fixed package installation documentation.
 
 ### 0.1.0
 
